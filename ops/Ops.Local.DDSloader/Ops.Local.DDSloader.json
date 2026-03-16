@@ -6,8 +6,24 @@
     "layout": {
         "portsIn": [
             {
+                "type": 1,
+                "name": "Trigger"
+            },
+            {
                 "type": 5,
-                "name": "File"
+                "name": "Directory"
+            },
+            {
+                "type": 3,
+                "name": "Filenames"
+            },
+            {
+                "type": 3,
+                "name": "Preload Frames"
+            },
+            {
+                "type": 3,
+                "name": "Visible Frame Indices"
             },
             {
                 "type": 0,
@@ -26,31 +42,6 @@
             },
             {
                 "type": 0,
-                "name": "Anisotropic index",
-                "values": [
-                    "0",
-                    "1",
-                    "2",
-                    "4",
-                    "8",
-                    "16"
-                ],
-                "subType": "integer"
-            },
-            {
-                "type": 0,
-                "name": "Data Format index",
-                "values": [
-                    "R",
-                    "RG",
-                    "RGB",
-                    "RGBA",
-                    "SRGBA"
-                ],
-                "subType": "integer"
-            },
-            {
-                "type": 0,
                 "name": "Flip",
                 "subType": "boolean"
             },
@@ -58,75 +49,54 @@
                 "type": 0,
                 "name": "Active",
                 "subType": "boolean"
-            },
-            {
-                "type": 0,
-                "name": "High Speed DDS",
-                "subType": "boolean"
-            },
-            {
-                "type": 0,
-                "name": "Sequence Optimized DDS",
-                "subType": "boolean"
-            },
-            {
-                "type": 5,
-                "name": "Reference DDS"
-            },
-            {
-                "type": 0,
-                "name": "Save Memory",
-                "subType": "boolean"
-            },
-            {
-                "type": 0,
-                "name": "Add Cachebuster",
-                "subType": "boolean"
-            },
-            {
-                "type": 0,
-                "name": "Use Patch Loading",
-                "subType": "boolean"
-            },
-            {
-                "type": 1,
-                "name": "Reload"
             }
         ],
         "portsOut": [
             {
-                "type": 2,
-                "name": "Texture",
-                "objType": "texture"
+                "type": 1,
+                "name": "Trigger Out"
             },
             {
-                "type": 2,
-                "name": "Format Info"
+                "type": 3,
+                "name": "Texture Out"
+            },
+            {
+                "type": 3,
+                "name": "Width"
+            },
+            {
+                "type": 3,
+                "name": "Height"
+            },
+            {
+                "type": 3,
+                "name": "Frame Loaded"
+            },
+            {
+                "type": 3,
+                "name": "Duration Load"
+            },
+            {
+                "type": 3,
+                "name": "Duration Swap"
             },
             {
                 "type": 0,
-                "name": "Width",
+                "name": "Frame Count",
                 "subType": "number"
             },
             {
-                "type": 0,
-                "name": "Height",
-                "subType": "number"
+                "type": 3,
+                "name": "Loaded"
             },
             {
                 "type": 0,
-                "name": "Aspect Ratio",
-                "subType": "number"
-            },
-            {
-                "type": 0,
-                "name": "Loaded",
+                "name": "Uncompressed",
                 "subType": "boolean"
             },
             {
-                "type": 0,
-                "name": "Loading",
-                "subType": "boolean"
+                "type": 5,
+                "name": "Format"
             }
         ]
     }

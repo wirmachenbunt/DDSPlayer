@@ -1,131 +1,649 @@
 const
-    filename = op.inUrl("File", [".jpg", ".png", ".webp", ".jpeg", ".avif", ".dds"]),
+    inTrigger = op.inTrigger("Trigger"),
+    inDirectory = op.inString("Directory", ""),
+    inFilenames = op.inArray("Filenames"),
+    inPreloadFrames = op.inArray("Preload Frames"),
+    inVisibleFrames = op.inArray("Visible Frame Indices"),
     tfilter = op.inSwitch("Filter", ["nearest", "linear", "mipmap"]),
     wrap = op.inValueSelect("Wrap", ["repeat", "mirrored repeat", "clamp to edge"], "clamp to edge"),
-    aniso = op.inSwitch("Anisotropic", ["0", "1", "2", "4", "8", "16"], "0"),
-    dataFrmt = op.inSwitch("Data Format", ["R", "RG", "RGB", "RGBA", "SRGBA"], "RGBA"),
     flip = op.inValueBool("Flip", false),
-    unpackAlpha = op.inValueBool("Pre Multiplied Alpha", false),
     active = op.inValueBool("Active", true),
-    highSpeedDds = op.inBool("High Speed DDS", true),
-    sequenceOptimizeDds = op.inBool("Sequence Optimized DDS", false),
-    referenceDds = op.inUrl("Reference DDS", [".dds"]),
-    inFreeMemory = op.inBool("Save Memory", true),
-    textureOut = op.outTexture("Texture"),
-    addCacheBust = op.inBool("Add Cachebuster", false),
-    usePatchLoading = op.inBool("Use Patch Loading", true),
-    inReload = op.inTriggerButton("Reload"),
-    ddsInfoOut = op.outObject("Format Info"),
-    width = op.outNumber("Width"),
-    height = op.outNumber("Height"),
-    ratio = op.outNumber("Aspect Ratio"),
-    loaded = op.outBoolNum("Loaded", 0),
-    loading = op.outBoolNum("Loading", 0);
+    outTrigger = op.outTrigger("Trigger Out"),
+    texturesOut = op.outArray("Texture Out"),
+    outWidth = op.outArray("Width"),
+    outHeight = op.outArray("Height"),
+    outFrameLoaded = op.outArray("Frame Loaded"),
+    outLoadTime = op.outArray("Duration Load"),
+    outSwapTime = op.outArray("Duration Swap"),
+    outFrameCount = op.outNumber("Frame Count", 0),
+    outPreloaded = op.outArray("Loaded"),
+    outUncompressed = op.outBoolNum("Uncompressed", false),
+    outFormat = op.outString("Format", "");
 
 const cgl = op.patch.cgl;
+const PFORMAT_RGBA8UB = CGL.Texture.PFORMATSTR_RGBA8UB;
+const PFORMAT_RGBA32F = CGL.Texture.PFORMATSTR_RGBA32F;
 
-op.toWorkPortsNeedToBeLinked(textureOut);
-op.setPortGroup("Size", [width, height]);
-
-let loadedFilename = null;
-let loadingId = null;
-let tex = null;
 let cgl_filter = CGL.Texture.FILTER_MIPMAP;
 let cgl_wrap = CGL.Texture.WRAP_REPEAT;
-let cgl_aniso = 0;
-let timedLoader = 0;
-let ddsSequenceProfile = null;
-let ddsSequenceProfileUrl = null;
-let ddsSequenceProfilePromise = null;
+let _cachedS3tc = undefined;  // cached WebGL extension
+let _cachedBptc = undefined;  // cached WebGL extension
 
-unpackAlpha.setUiAttribs({ "hidePort": true });
-unpackAlpha.onChange =
-    filename.onChange =
-    dataFrmt.onChange =
-    addCacheBust.onChange =
-    usePatchLoading.onChange =
-    highSpeedDds.onChange =
-    sequenceOptimizeDds.onChange =
-    referenceDds.onChange =
-    flip.onChange = reloadSoon;
-aniso.onChange = tfilter.onChange = onFilterChange;
+// ============================================================
+// Architecture mirrors github.com/woeishi/VVVV.DX11.Player:
+//
+// Player.cs   -> preload(): keep existing frames, add new, dispose stale
+// Frame.cs    -> Frame class: CPU-only async load, deferred GPU upload
+// GPUDecoder  -> setSRV() + createTextureFromDds for lazy GPU upload
+// MemoryPool  -> browser HTTP cache + ArrayBuffer transfer (zero-copy)
+// ============================================================
+
+const _frames = new Map();      // key (int) -> Frame (mirrors Player.frames)
+let _requestedKeys = [];        // ordered preload keys (mirrors Player.requestedKeys)
+let _needsPreload = false;      // dirty: preload list changed since last trigger
+let _needsOutput = false;       // dirty: visible list or async load completed
+let _needsClear = false;        // dirty: directory or filter/wrap changed
+
+// ---- Texture pool (reusable GPU textures, mirrors VVVV SetBySRV reuse) ----
+// One texture per visible slot. Re-upload DDS data into existing GL texture
+// instead of creating/deleting textures per frame.
+const _texPool = [];             // CGL.Texture[] — reusable pool
+let _texPoolMeta = [];           // string[] — url currently in each pool slot
+
+function getOrCreatePoolTexture(slot, dds)
+{
+    var tex = _texPool[slot];
+    if (!tex)
+    {
+        var ddsFilter = cgl_filter === CGL.Texture.FILTER_MIPMAP ? CGL.Texture.FILTER_LINEAR : cgl_filter;
+        tex = new CGL.Texture(cgl, {
+            "filter": ddsFilter,
+            "wrap": cgl_wrap,
+            "pixelFormat": dds.pixelFormat
+        });
+        tex.flip = flip.get();
+        _texPool[slot] = tex;
+    }
+    return tex;
+}
+
+function uploadToPoolTexture(slot, dds, frameUrl)
+{
+    // Skip re-upload if same content already in this slot
+    if (_texPoolMeta[slot] === frameUrl) return _texPool[slot];
+
+    var tex = getOrCreatePoolTexture(slot, dds);
+    var gl = cgl.gl;
+    var ddsFilter = cgl_filter === CGL.Texture.FILTER_MIPMAP ? CGL.Texture.FILTER_LINEAR : cgl_filter;
+
+    if (dds.isCompressedDxt && dds.compressedData)
+    {
+        if (_cachedS3tc === undefined) _cachedS3tc = getS3tcExtension(gl);
+        if (_cachedBptc === undefined) _cachedBptc = getBptcExtension(gl);
+        var internalFormat = getCompressedInternalFormat(_cachedS3tc, _cachedBptc, dds.format);
+        if (internalFormat)
+        {
+            tex.width = dds.width;
+            tex.height = dds.height;
+            gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+            gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internalFormat, dds.width, dds.height, 0, dds.compressedData);
+            tex._setFilter();
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            _texPoolMeta[slot] = frameUrl;
+            return tex;
+        }
+    }
+
+    var pixels = dds.pixels;
+    if (!pixels) return null;
+
+    tex.flip = flip.get();
+    tex.initFromData(pixels, dds.width, dds.height, ddsFilter, cgl_wrap);
+    _texPoolMeta[slot] = frameUrl;
+    return tex;
+}
+
+function clearTexPool()
+{
+    for (var i = 0; i < _texPool.length; i++)
+    {
+        if (_texPool[i]) _texPool[i].delete();
+    }
+    _texPool.length = 0;
+    _texPoolMeta.length = 0;
+}
+
+// ---- Frame (mirrors Frame.cs) ----
+
+function Frame(url)
+{
+    this.url = url;
+    this.loaded = false;
+    this.disposed = false;
+    this.ddsData = null;         // parsed DDS result (CPU-side only)
+    this.loadTime = 0;
+    this.swapTime = 0;
+    this._abort = new AbortController();
+    this._loadStart = 0;
+}
+
+// Mirrors Frame.LoadAsync() — fetch + fast-path header parse for compressed,
+// worker only for uncompressed pixel decode
+Frame.prototype.loadAsync = function ()
+{
+    var self = this;
+    self._loadStart = performance.now();
+
+    fetch(self.url, { signal: self._abort.signal })
+        .then(function (res)
+        {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.arrayBuffer();
+        })
+        .then(function (arrayBuffer)
+        {
+            if (self.disposed) return;
+
+            // Fast path: parse header on main thread (reads ~128 bytes)
+            var header = parseDdsHeader(arrayBuffer);
+
+            if (header.isCompressedDxt)
+            {
+                // Compressed: compressedData is a zero-copy view into arrayBuffer
+                // No worker needed — header parse is the only CPU work
+                var dds = {
+                    "width": header.width,
+                    "height": header.height,
+                    "pixels": null,
+                    "dataOffset": header.dataOffset,
+                    "isCompressedDxt": true,
+                    "compressedData": new Uint8Array(arrayBuffer, header.dataOffset, header.dataSize),
+                    "format": header.format,
+                    "pixelFormat": PFORMAT_RGBA8UB
+                };
+                self.ddsData = dds;
+                self.loaded = true;
+                self.loadTime = performance.now() - self._loadStart;
+                _needsOutput = true;
+                return;
+            }
+
+            // Slow path: uncompressed formats need CPU pixel decode in worker
+            return dispatchToWorker(arrayBuffer).then(function (dds)
+            {
+                if (!dds || self.disposed) return;
+                dds.pixelFormat = dds.format === "A32B32G32R32F" ? PFORMAT_RGBA32F : PFORMAT_RGBA8UB;
+                self.ddsData = dds;
+                self.loaded = true;
+                self.loadTime = performance.now() - self._loadStart;
+                _needsOutput = true;
+            });
+        })
+        .catch(function (err)
+        {
+            if (!self.disposed && err && err.name !== "AbortError")
+                console.warn("[DDSloader] load failed:", self.url, err.message || err);
+        });
+};
+
+// Mirrors Frame.SetSRV() — upload into reusable pool texture at given slot
+Frame.prototype.setSRV = function (slot)
+{
+    if (!this.loaded || !this.ddsData) return null;
+
+    var swapStart = performance.now();
+    var tex = uploadToPoolTexture(slot, this.ddsData, this.url);
+    this.swapTime = performance.now() - swapStart;
+
+    return tex;
+};
+
+// Mirrors Frame.Dispose() — CPU data only, no GPU texture owned
+Frame.prototype.dispose = function ()
+{
+    this.disposed = true;
+    this._abort.abort();
+    this.ddsData = null;
+};
+
+// ---- Trigger-driven evaluate (mirrors VVVV Evaluate per mainloop tick) ----
+
+inTrigger.onTriggered = function ()
+{
+    if (!active.get())
+    {
+        outTrigger.trigger();
+        return;
+    }
+
+    if (_needsClear)
+    {
+        _needsClear = false;
+        clearAllFrames();
+        _needsPreload = true;
+    }
+
+    if (_needsPreload)
+    {
+        _needsPreload = false;
+        preload(inPreloadFrames.get());
+        // preload() calls updateOutputs() internally
+    }
+    else if (_needsOutput)
+    {
+        updateOutputs();
+    }
+    _needsOutput = false;
+
+    outTrigger.trigger();
+};
+
+// ---- Preload (mirrors Player.Preload) ----
+
+function preload(indices)
+{
+    var filenames = inFilenames.get();
+    var frameCount = (filenames && filenames.length) || 0;
+
+    _requestedKeys.length = 0;
+
+    if (!indices || !indices.length || !frameCount)
+    {
+        for (var frame of _frames.values()) frame.dispose();
+        _frames.clear();
+        updateOutputs();
+        return;
+    }
+
+    var toDelete = new Set(_frames.keys());
+
+    for (var i = 0; i < indices.length; i++)
+    {
+        var key = ((indices[i] % frameCount) + frameCount) % frameCount; // mirrors VMath.Zmod
+        _requestedKeys.push(key);
+
+        if (_frames.has(key))
+        {
+            toDelete.delete(key);
+        }
+        else
+        {
+            var url = resolveUrl(filenames[key]);
+            var frame = new Frame(url);
+            _frames.set(key, frame);
+            frame.loadAsync();
+        }
+    }
+
+    for (var d of toDelete)
+    {
+        _frames.get(d).dispose();
+        _frames.delete(d);
+    }
+
+    updateOutputs();
+}
+
+// Mirrors Player[index] — index into requestedKeys with wrapping
+function getFrame(index)
+{
+    if (!_requestedKeys.length) return null;
+    var id = ((index % _requestedKeys.length) + _requestedKeys.length) % _requestedKeys.length;
+    return _frames.get(_requestedKeys[id]) || null;
+}
+
+function clearAllFrames()
+{
+    for (var frame of _frames.values()) frame.dispose();
+    _frames.clear();
+    _requestedKeys.length = 0;
+    clearTexPool();
+}
+
+function resolveUrl(name)
+{
+    const dir = String(inDirectory.get() || "");
+    const sep = dir && !dir.endsWith("/") && !dir.endsWith("\\") ? "/" : "";
+    return op.patch.getFilePath(dir + sep + String(name));
+}
+
+// ---- Worker pool (parallel DDS parsing — mirrors .NET ThreadPool) ----
+
+let _workerPool = null;
+let _workerBlobUrl = null;
+const _workerQueue = [];
+let _workerJobId = 0;
+const _workerCallbacks = new Map();
+
+function buildWorkerSource()
+{
+    const constants =
+        "const DDS_MAGIC=" + DDS_MAGIC + ";" +
+        "const DDS_FOURCC=" + DDS_FOURCC + ";" +
+        "const DDS_RGB=" + DDS_RGB + ";" +
+        "const FOURCC_DXT1=" + FOURCC_DXT1 + ";" +
+        "const FOURCC_DXT3=" + FOURCC_DXT3 + ";" +
+        "const FOURCC_DXT5=" + FOURCC_DXT5 + ";" +
+        "const FOURCC_DX10=" + FOURCC_DX10 + ";" +
+        "const FOURCC_A16B16G16R16F=" + FOURCC_A16B16G16R16F + ";" +
+        "const FOURCC_A32B32G32R32F=" + FOURCC_A32B32G32R32F + ";" +
+        "const DXGI_FORMAT_R32G32B32A32_FLOAT=" + DXGI_FORMAT_R32G32B32A32_FLOAT + ";" +
+        "const DXGI_FORMAT_R16G16B16A16_FLOAT=" + DXGI_FORMAT_R16G16B16A16_FLOAT + ";" +
+        "const DXGI_FORMAT_BC1_UNORM=" + DXGI_FORMAT_BC1_UNORM + ";" +
+        "const DXGI_FORMAT_BC1_UNORM_SRGB=" + DXGI_FORMAT_BC1_UNORM_SRGB + ";" +
+        "const DXGI_FORMAT_BC2_UNORM=" + DXGI_FORMAT_BC2_UNORM + ";" +
+        "const DXGI_FORMAT_BC3_UNORM=" + DXGI_FORMAT_BC3_UNORM + ";" +
+        "const DXGI_FORMAT_BC4_UNORM=" + DXGI_FORMAT_BC4_UNORM + ";" +
+        "const DXGI_FORMAT_BC5_UNORM=" + DXGI_FORMAT_BC5_UNORM + ";" +
+        "const DXGI_FORMAT_BC6H_UF16=" + DXGI_FORMAT_BC6H_UF16 + ";" +
+        "const DXGI_FORMAT_BC7_UNORM=" + DXGI_FORMAT_BC7_UNORM + ";" +
+        "const PFORMAT_RGBA8UB=" + JSON.stringify(PFORMAT_RGBA8UB) + ";" +
+        "const PFORMAT_RGBA32F=" + JSON.stringify(PFORMAT_RGBA32F) + ";";
+
+    const fns = [
+        fourCCToString, decodeRgb565, colorLerp, unpackMask,
+        decodeDxt1, decodeDxt3, decodeDxt5, decodeDdsPixels,
+        parseDds
+    ].map(function (fn) { return fn.toString(); }).join("\n");
+
+    const handler =
+        "self.onmessage=function(e){" +
+        "var m=e.data,id=m.id;" +
+        "try{" +
+        "var dds=parseDds(m.arrayBuffer);" +
+        "if(dds.compressedData){" +
+        "var c=new Uint8Array(dds.compressedData.length);" +
+        "c.set(dds.compressedData);" +
+        "dds.compressedData=c;}" +
+        "var t=[];" +
+        "if(dds.pixels&&dds.pixels.buffer)t.push(dds.pixels.buffer);" +
+        "if(dds.compressedData&&dds.compressedData.buffer)t.push(dds.compressedData.buffer);" +
+        "self.postMessage({id:id,result:{" +
+        "width:dds.width,height:dds.height,pixels:dds.pixels," +
+        "dataOffset:dds.dataOffset,isCompressedDxt:dds.isCompressedDxt," +
+        "compressedData:dds.compressedData,format:dds.format,pixelFormat:dds.pixelFormat}},t);" +
+        "}catch(err){" +
+        "self.postMessage({id:id,error:err.message||String(err)});}" +
+        "};";
+
+    return constants + "\n" + fns + "\n" + handler;
+}
+
+function createWorker()
+{
+    const w = new Worker(_workerBlobUrl);
+    w._busy = false;
+    w._jobId = 0;
+    w.onmessage = function (e) { onWorkerMessage(w, e); };
+    w.onerror = function (err) { onWorkerError(w, err); };
+    return w;
+}
+
+function initWorkerPool()
+{
+    if (_workerPool) return;
+    const poolSize = Math.min(
+        (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4, 8
+    );
+    const src = buildWorkerSource();
+    const blob = new Blob([src], { "type": "application/javascript" });
+    _workerBlobUrl = URL.createObjectURL(blob);
+    _workerPool = [];
+    for (let i = 0; i < poolSize; i++)
+        _workerPool.push(createWorker());
+}
+
+function terminateWorkerPool()
+{
+    if (_workerPool)
+    {
+        for (let i = 0; i < _workerPool.length; i++) _workerPool[i].terminate();
+        _workerPool = null;
+    }
+    if (_workerBlobUrl) { URL.revokeObjectURL(_workerBlobUrl); _workerBlobUrl = null; }
+    _workerQueue.length = 0;
+    _workerCallbacks.forEach(function (cb) { cb.reject(new Error("terminated")); });
+    _workerCallbacks.clear();
+}
+
+function dispatchToWorker(arrayBuffer)
+{
+    initWorkerPool();
+    return new Promise(function (resolve, reject)
+    {
+        const id = ++_workerJobId;
+        _workerCallbacks.set(id, { "resolve": resolve, "reject": reject });
+        const job = { "id": id, "arrayBuffer": arrayBuffer };
+        const idle = _workerPool.find(function (w) { return !w._busy; });
+        if (idle)
+        {
+            idle._busy = true;
+            idle._jobId = id;
+            idle.postMessage(job, [arrayBuffer]);
+        }
+        else
+        {
+            _workerQueue.push(job);
+        }
+    });
+}
+
+function onWorkerMessage(worker, e)
+{
+    worker._busy = false;
+    worker._jobId = 0;
+    const data = e.data;
+    const cb = _workerCallbacks.get(data.id);
+    if (cb)
+    {
+        _workerCallbacks.delete(data.id);
+        if (data.error) cb.reject(new Error(data.error));
+        else cb.resolve(data.result);
+    }
+    if (_workerQueue.length > 0)
+    {
+        const next = _workerQueue.shift();
+        worker._busy = true;
+        worker._jobId = next.id;
+        worker.postMessage(next, [next.arrayBuffer]);
+    }
+}
+
+function onWorkerError(worker, err)
+{
+    const jobId = worker._jobId;
+    worker._busy = false;
+    worker._jobId = 0;
+    if (jobId)
+    {
+        const cb = _workerCallbacks.get(jobId);
+        if (cb) { _workerCallbacks.delete(jobId); cb.reject(new Error(String(err && err.message || err))); }
+    }
+    if (_workerQueue.length > 0)
+    {
+        const next = _workerQueue.shift();
+        worker._busy = true;
+        worker._jobId = next.id;
+        worker.postMessage(next, [next.arrayBuffer]);
+    }
+}
+
+// ---- GPU upload helpers ----
+
+// ---- Output (mirrors PlayerDX11TextureNode.Update) ----
+
+function updateOutputs()
+{
+    var visibleIndices = inVisibleFrames.get();
+    var visCount = (visibleIndices && visibleIndices.length) || 0;
+
+    // Shrink texture pool if visible count decreased
+    while (_texPool.length > visCount)
+    {
+        var old = _texPool.pop();
+        if (old) old.delete();
+        _texPoolMeta.pop();
+    }
+
+    // --- Per-visible-frame outputs (mirrors Update GPU pass) ---
+    var texArr = [];
+    var widthArr = [];
+    var heightArr = [];
+    var frameLoadedArr = [];
+    var loadTimeArr = [];
+    var swapTimeArr = [];
+    var lastGoodTex = null;
+
+    for (var i = 0; i < visCount; i++)
+    {
+        var frame = getFrame(visibleIndices[i]);
+
+        if (frame && frame.loaded)
+        {
+            var tex = frame.setSRV(i);
+            if (tex)
+            {
+                lastGoodTex = tex;
+                texArr.push(tex);
+                widthArr.push(frame.ddsData ? frame.ddsData.width : 0);
+                heightArr.push(frame.ddsData ? frame.ddsData.height : 0);
+                frameLoadedArr.push(true);
+                loadTimeArr.push(frame.loadTime);
+                swapTimeArr.push(frame.swapTime);
+                continue;
+            }
+        }
+
+        // hold-frame: show last valid pool texture for this slot
+        texArr.push(lastGoodTex || (_texPool[i] || null));
+        widthArr.push(0);
+        heightArr.push(0);
+        frameLoadedArr.push(false);
+        loadTimeArr.push(0);
+        swapTimeArr.push(0);
+    }
+
+    texturesOut.set(visCount ? texArr : null);
+    outWidth.set(widthArr);
+    outHeight.set(heightArr);
+    outFrameLoaded.set(frameLoadedArr);
+    outLoadTime.set(loadTimeArr);
+    outSwapTime.set(swapTimeArr);
+
+    // --- Uncompressed flag (from first visible loaded frame) ---
+    var anyUncompressed = false;
+    for (var u = 0; u < visCount; u++)
+    {
+        var uf = getFrame(visibleIndices[u]);
+        if (uf && uf.loaded && uf.ddsData)
+        {
+            anyUncompressed = !uf.ddsData.isCompressedDxt;
+            break;
+        }
+    }
+    outUncompressed.set(anyUncompressed);
+
+    // --- Per-preload-frame outputs ---
+    var preloadedArr = [];
+    for (var k = 0; k < _requestedKeys.length; k++)
+    {
+        var pf = _frames.get(_requestedKeys[k]);
+        preloadedArr.push(pf ? pf.loaded : false);
+    }
+    outPreloaded.set(preloadedArr);
+
+    // --- Frame count ---
+    var filenames = inFilenames.get();
+    outFrameCount.set((filenames && filenames.length) || 0);
+}
+
+// ---- Event handlers (set dirty flags, evaluated on next trigger) ----
+
+inFilenames.onChange = function ()
+{
+    var filenames = inFilenames.get();
+    outFrameCount.set((filenames && filenames.length) || 0);
+    _needsPreload = true;
+};
+
+inPreloadFrames.onChange = function ()
+{
+    _needsPreload = true;
+};
+
+inVisibleFrames.onChange = function ()
+{
+    _needsOutput = true;
+};
+
+inDirectory.onChange = function ()
+{
+    _needsClear = true;
+    _needsPreload = true;
+    probeFirstFrameFormat();
+};
+
+function probeFirstFrameFormat()
+{
+    var dir = inDirectory.get();
+    var filenames = inFilenames.get();
+    if (!dir || !filenames || !filenames.length) { outFormat.set(""); return; }
+
+    var url = dir + filenames[0];
+    fetch(url).then(function (res)
+    {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        // Only need the header — read first 148 bytes (128 standard + 20 DX10)
+        var reader = res.body.getReader();
+        var chunks = [];
+        var total = 0;
+        function pump()
+        {
+            return reader.read().then(function (result)
+            {
+                if (result.done) return concatChunks();
+                chunks.push(result.value);
+                total += result.value.byteLength;
+                if (total >= 148) { reader.cancel(); return concatChunks(); }
+                return pump();
+            });
+        }
+        function concatChunks()
+        {
+            var buf = new Uint8Array(total);
+            var off = 0;
+            for (var i = 0; i < chunks.length; i++) { buf.set(chunks[i], off); off += chunks[i].byteLength; }
+            return buf.buffer;
+        }
+        return pump();
+    })
+    .then(function (arrayBuffer)
+    {
+        if (!arrayBuffer) return;
+        var header = parseDdsHeader(arrayBuffer);
+        outFormat.set(header.format || "UNKNOWN");
+    })
+    .catch(function () { outFormat.set(""); });
+}
+
+tfilter.onChange = onFilterChange;
 wrap.onChange = onWrapChange;
 
 tfilter.set("mipmap");
 wrap.set("repeat");
 
-textureOut.setRef(CGL.Texture.getEmptyTexture(cgl));
-
-inReload.onTriggered = reloadSoon;
-
 active.onChange = function ()
 {
-    if (active.get())
+    if (!active.get())
     {
-        if (loadedFilename != filename.get() || !tex) reloadSoon();
-        else textureOut.setRef(tex);
+        clearAllFrames();
+        texturesOut.set(null);
     }
     else
     {
-        textureOut.setRef(CGL.Texture.getEmptyTexture(cgl));
-        ddsInfoOut.set(null);
-        width.set(CGL.Texture.getEmptyTexture(cgl).width);
-        height.set(CGL.Texture.getEmptyTexture(cgl).height);
-        if (tex)tex.delete();
-        op.setUiAttrib({ "extendTitle": "" });
-        tex = null;
+        _needsPreload = true;
     }
 };
-
-const setTempTexture = function ()
-{
-    const t = CGL.Texture.getTempTexture(cgl);
-    textureOut.setRef(t);
-};
-
-function reloadSoon(nocache)
-{
-    clearTimeout(timedLoader);
-    timedLoader = setTimeout(function ()
-    {
-        realReload(nocache);
-    }, 1);
-}
-
-function getPixelFormat()
-{
-    if (dataFrmt.get() == "R") return CGL.Texture.PFORMATSTR_R8UB;
-    if (dataFrmt.get() == "RG") return CGL.Texture.PFORMATSTR_RG8UB;
-    if (dataFrmt.get() == "RGB") return CGL.Texture.PFORMATSTR_RGB8UB;
-    if (dataFrmt.get() == "SRGBA") return CGL.Texture.PFORMATSTR_SRGBA8;
-
-    return CGL.Texture.PFORMATSTR_RGBA8UB;
-}
-
-function startPatchLoading(name, file)
-{
-    if (!usePatchLoading.get()) return null;
-    return cgl.patch.loading.start(name, file, op);
-}
-
-function finishPatchLoading(id)
-{
-    if (!usePatchLoading.get()) return null;
-    if (!id) return null;
-    return cgl.patch.loading.finished(id);
-}
-
-function runAssetLoadingTask(taskFn)
-{
-    if (usePatchLoading.get())
-    {
-        cgl.patch.loading.addAssetLoadingTask(taskFn);
-    }
-    else
-    {
-        taskFn();
-    }
-}
 
 const DDS_MAGIC = 0x20534444;
 const DDS_FOURCC = 0x4;
@@ -239,45 +757,6 @@ function getCompressedInternalFormat(s3tcExt, bptcExt, format)
     }
 
     return null;
-}
-
-function tryCreateCompressedDdsTexture(dds, filter, wrap)
-{
-    const gl = cgl.gl;
-    const s3tcExt = getS3tcExtension(gl);
-    const bptcExt = getBptcExtension(gl);
-
-    const internalFormat = getCompressedInternalFormat(s3tcExt, bptcExt, dds.format);
-    if (!internalFormat)
-    {
-        let reason = "No suitable compressed texture extension available";
-        if (dds.format === "BC7") reason = "BC7 requires EXT_texture_compression_bptc";
-        else reason = "S3TC extension not available or format unsupported";
-        return { "tex": null, "reason": reason };
-    }
-
-    try
-    {
-        const compressedTex = new CGL.Texture(cgl, {
-            "filter": filter,
-            "wrap": wrap
-        });
-
-        compressedTex.flip = false;
-        compressedTex.width = dds.width;
-        compressedTex.height = dds.height;
-
-        gl.bindTexture(gl.TEXTURE_2D, compressedTex.tex);
-        gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internalFormat, dds.width, dds.height, 0, dds.compressedData);
-        compressedTex._setFilter();
-        gl.bindTexture(gl.TEXTURE_2D, null);
-
-        return { "tex": compressedTex, "reason": null };
-    }
-    catch (e)
-    {
-        return { "tex": null, "reason": e && e.message ? e.message : "compressed upload failed" };
-    }
 }
 
 function decodeDxt1(data, offset, width, height)
@@ -485,6 +964,53 @@ function decodeDxt5(data, offset, width, height)
     return rgba;
 }
 
+// Fast header-only parse — reads ~128 bytes, no pixel decode, no data copy.
+// Returns { width, height, dataOffset, dataSize, isCompressedDxt, format } or throws.
+function parseDdsHeader(arrayBuffer)
+{
+    var data = new DataView(arrayBuffer);
+    if (data.byteLength < 128) throw new Error("DDS file too small");
+
+    var magic = data.getUint32(0, true);
+    if (magic !== DDS_MAGIC) throw new Error("Invalid DDS magic");
+
+    var width = data.getUint32(16, true);
+    var height = data.getUint32(12, true);
+    if (!width || !height) throw new Error("Invalid DDS dimensions");
+
+    var pfFlags = data.getUint32(80, true);
+    var fourCC = data.getUint32(84, true);
+    var rgbBits = data.getUint32(88, true);
+
+    var offset = 128;
+    var dxgiFormat = null;
+    if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_DX10)
+    {
+        dxgiFormat = data.getUint32(128, true);
+        offset = 148;
+    }
+
+    var blocks = Math.ceil(width / 4) * Math.ceil(height / 4);
+
+    // Compressed formats — fast path
+    if ((pfFlags & DDS_FOURCC) && (fourCC === FOURCC_DXT1 || dxgiFormat === DXGI_FORMAT_BC1_UNORM || dxgiFormat === DXGI_FORMAT_BC1_UNORM_SRGB))
+        return { "width": width, "height": height, "dataOffset": offset, "dataSize": blocks * 8, "isCompressedDxt": true, "format": "DXT1" };
+    if ((pfFlags & DDS_FOURCC) && (fourCC === FOURCC_DXT3 || dxgiFormat === DXGI_FORMAT_BC2_UNORM))
+        return { "width": width, "height": height, "dataOffset": offset, "dataSize": blocks * 16, "isCompressedDxt": true, "format": "DXT3" };
+    if ((pfFlags & DDS_FOURCC) && (fourCC === FOURCC_DXT5 || dxgiFormat === DXGI_FORMAT_BC3_UNORM))
+        return { "width": width, "height": height, "dataOffset": offset, "dataSize": blocks * 16, "isCompressedDxt": true, "format": "DXT5" };
+    if (dxgiFormat === DXGI_FORMAT_BC7_UNORM)
+        return { "width": width, "height": height, "dataOffset": offset, "dataSize": blocks * 16, "isCompressedDxt": true, "format": "BC7" };
+
+    // Uncompressed formats — need worker decode
+    if ((pfFlags & DDS_RGB) && rgbBits === 32)
+        return { "width": width, "height": height, "dataOffset": offset, "dataSize": width * height * 4, "isCompressedDxt": false, "format": "RGBA32" };
+    if ((pfFlags & DDS_FOURCC) && (fourCC === FOURCC_A32B32G32R32F || dxgiFormat === DXGI_FORMAT_R32G32B32A32_FLOAT))
+        return { "width": width, "height": height, "dataOffset": offset, "dataSize": width * height * 16, "isCompressedDxt": false, "format": "A32B32G32R32F" };
+
+    return { "width": width, "height": height, "dataOffset": offset, "dataSize": 0, "isCompressedDxt": false, "format": "UNKNOWN" };
+}
+
 function decodeDdsPixels(dds, arrayBuffer)
 {
     if (dds.pixels) return dds.pixels;
@@ -502,277 +1028,7 @@ function decodeDdsPixels(dds, arrayBuffer)
     throw new Error("Could not decode DDS pixel data");
 }
 
-function createDdsProfileFromData(data)
-{
-    if (data.byteLength < 128) throw new Error("DDS file too small");
-
-    const magic = data.getUint32(0, true);
-    if (magic !== DDS_MAGIC) throw new Error("Invalid DDS magic");
-
-    const width = data.getUint32(16, true);
-    const height = data.getUint32(12, true);
-    if (!width || !height) throw new Error("Invalid DDS dimensions");
-
-    const pfFlags = data.getUint32(80, true);
-    const fourCC = data.getUint32(84, true);
-    const rgbBits = data.getUint32(88, true);
-    const rMask = data.getUint32(92, true);
-    const gMask = data.getUint32(96, true);
-    const bMask = data.getUint32(100, true);
-    const aMask = data.getUint32(104, true);
-    const mipMapCount = Math.max(1, data.getUint32(28, true) || 1);
-    const caps2 = data.getUint32(112, true);
-
-    let dataOffset = 128;
-    let dxgiFormat = null;
-    if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_DX10)
-    {
-        dxgiFormat = data.getUint32(128, true);
-        // DDS_HEADER_DXT10 is 20 bytes
-        dataOffset = 128 + 20;
-
-        const blocks = Math.ceil(width / 4) * Math.ceil(height / 4);
-
-        if (dxgiFormat === DXGI_FORMAT_BC1_UNORM || dxgiFormat === DXGI_FORMAT_BC1_UNORM_SRGB)
-        {
-            format = "DXT1";
-            isCompressedDxt = true;
-            dataSize = blocks * 8;
-        }
-        else if (dxgiFormat === DXGI_FORMAT_BC2_UNORM)
-        {
-            format = "DXT3";
-            isCompressedDxt = true;
-            dataSize = blocks * 16;
-        }
-        else if (dxgiFormat === DXGI_FORMAT_BC3_UNORM)
-        {
-            format = "DXT5";
-            isCompressedDxt = true;
-            dataSize = blocks * 16;
-        }
-        else if (dxgiFormat === DXGI_FORMAT_R32G32B32A32_FLOAT)
-        {
-            format = "A32B32G32R32F";
-            pixelFormat = CGL.Texture.PFORMATSTR_RGBA32F;
-            dataSize = width * height * 16;
-        }
-        else if (dxgiFormat === DXGI_FORMAT_R16G16B16A16_FLOAT)
-        {
-            throw new Error("DDS R16G16B16A16F (DX10) is currently not supported by this op");
-        }
-        else if (dxgiFormat === DXGI_FORMAT_BC7_UNORM)
-        {
-            // BC7 blocks are 16 bytes per 4x4 block
-            format = "BC7";
-            isCompressedDxt = true;
-            dataSize = blocks * 16;
-        }
-        else
-        {
-            throw new Error("Unsupported DXGI format in DX10 DDS: " + dxgiFormat);
-        }
-    }
-
-    let format = "UNKNOWN";
-    let pixelFormat = CGL.Texture.PFORMATSTR_RGBA8UB;
-    let isCompressedDxt = false;
-    let dataSize = 0;
-
-    if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_DXT1)
-    {
-        format = "DXT1";
-        isCompressedDxt = true;
-        dataSize = Math.ceil(width / 4) * Math.ceil(height / 4) * 8;
-    }
-    else if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_DXT3)
-    {
-        format = "DXT3";
-        isCompressedDxt = true;
-        dataSize = Math.ceil(width / 4) * Math.ceil(height / 4) * 16;
-    }
-    else if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_DXT5)
-    {
-        format = "DXT5";
-        isCompressedDxt = true;
-        dataSize = Math.ceil(width / 4) * Math.ceil(height / 4) * 16;
-    }
-    else if ((pfFlags & DDS_RGB) && rgbBits === 32)
-    {
-        format = "RGBA32";
-        dataSize = width * height * 4;
-    }
-    else if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_A32B32G32R32F)
-    {
-        format = "A32B32G32R32F";
-        pixelFormat = CGL.Texture.PFORMATSTR_RGBA32F;
-        dataSize = width * height * 16;
-    }
-    else if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_A16B16G16R16F)
-    {
-        throw new Error("DDS A16B16G16R16F is currently not supported by this op");
-    }
-    else
-    {
-        const infoStr = "pfFlags=" + pfFlags + " fourCC=" + fourCC + "(" + fourCCToString(fourCC) + ") rgbBits=" + rgbBits;
-        throw new Error("Unsupported DDS pixel format: " + infoStr + ". Supported: DXT1/3/5, 32bit RGBA, A32B32G32R32F, or DX10 with BC1/2/3/R32G32B32A32F.");
-    }
-
-    if (dataOffset + dataSize > data.byteLength) throw new Error("DDS data is truncated");
-
-    return {
-        "width": width,
-        "height": height,
-        "dataOffset": dataOffset,
-        "dataSize": dataSize,
-        "isCompressedDxt": isCompressedDxt,
-        "format": format,
-        "pixelFormat": pixelFormat,
-        "fourCC": fourCC,
-        "dxgiFormat": dxgiFormat,
-        "pfFlags": pfFlags,
-        "rgbBits": rgbBits,
-        "rMask": rMask,
-        "gMask": gMask,
-        "bMask": bMask,
-        "aMask": aMask,
-        "mipMapCount": mipMapCount,
-        "isCubemap": (caps2 & 0x00000200) !== 0
-    };
-}
-
-function parseDdsWithProfile(arrayBuffer, profile, includeInfo)
-{
-    const data = new DataView(arrayBuffer);
-    if (data.byteLength < 128) throw new Error("DDS file too small");
-
-    const magic = data.getUint32(0, true);
-    if (magic !== DDS_MAGIC) throw new Error("Invalid DDS magic");
-
-    const width = data.getUint32(16, true);
-    const height = data.getUint32(12, true);
-    if (width !== profile.width || height !== profile.height)
-    {
-        throw new Error("DDS dimensions differ from reference profile");
-    }
-
-    if (profile.dataOffset + profile.dataSize > data.byteLength) throw new Error("DDS data is truncated");
-
-    let pixels = null;
-    let compressedData = null;
-
-    if (profile.isCompressedDxt)
-    {
-        compressedData = new Uint8Array(arrayBuffer, profile.dataOffset, profile.dataSize);
-    }
-    else if (profile.format === "RGBA32")
-    {
-        const pixelCount = profile.width * profile.height;
-        pixels = new Uint8Array(pixelCount * 4);
-        for (let i = 0; i < pixelCount; i++)
-        {
-            const v = data.getUint32(profile.dataOffset + i * 4, true);
-            const out = i * 4;
-            pixels[out + 0] = unpackMask(v, profile.rMask);
-            pixels[out + 1] = unpackMask(v, profile.gMask);
-            pixels[out + 2] = unpackMask(v, profile.bMask);
-            pixels[out + 3] = profile.aMask ? unpackMask(v, profile.aMask) : 255;
-        }
-    }
-    else if (profile.format === "A32B32G32R32F")
-    {
-        const pixelCount = profile.width * profile.height;
-        pixels = new Float32Array(pixelCount * 4);
-        for (let i = 0; i < pixelCount; i++)
-        {
-            const base = profile.dataOffset + i * 16;
-            const out = i * 4;
-
-            pixels[out + 0] = data.getFloat32(base + 0, true);
-            pixels[out + 1] = data.getFloat32(base + 4, true);
-            pixels[out + 2] = data.getFloat32(base + 8, true);
-            pixels[out + 3] = data.getFloat32(base + 12, true);
-        }
-    }
-    else
-    {
-        throw new Error("Unsupported DDS profile format");
-    }
-
-    return {
-        "width": profile.width,
-        "height": profile.height,
-        "pixels": pixels,
-        "dataOffset": profile.dataOffset,
-        "isCompressedDxt": profile.isCompressedDxt,
-        "compressedData": compressedData,
-        "format": profile.format,
-        "pixelFormat": profile.pixelFormat,
-        "info": includeInfo ? {
-            "format": profile.format,
-            "pixelFormat": profile.pixelFormat,
-            "fourCC": profile.fourCC,
-            "fourCCString": fourCCToString(profile.fourCC),
-            "pfFlags": profile.pfFlags,
-            "rgbBits": profile.rgbBits,
-            "width": profile.width,
-            "height": profile.height,
-            "mipMapCount": profile.mipMapCount,
-            "isCubemap": profile.isCubemap,
-            "highSpeedEnabled": highSpeedDds.get(),
-            "fastPathUsed": false,
-            "fastPathReason": "Reference profile path"
-        } : null
-    };
-}
-
-function getReferenceDdsUrl()
-{
-    if (!referenceDds.get() || referenceDds.get() == "0") return null;
-
-    let url = op.patch.getFilePath(String(referenceDds.get()));
-    if (String(referenceDds.get()).indexOf("data:") == 0) url = referenceDds.get();
-    return url;
-}
-
-function ensureDdsSequenceProfile()
-{
-    if (!sequenceOptimizeDds.get()) return Promise.resolve(null);
-
-    const url = getReferenceDdsUrl();
-    if (!url) return Promise.resolve(null);
-
-    if (ddsSequenceProfile && ddsSequenceProfileUrl === url) return Promise.resolve(ddsSequenceProfile);
-    if (ddsSequenceProfilePromise && ddsSequenceProfileUrl === url) return ddsSequenceProfilePromise;
-
-    ddsSequenceProfile = null;
-    ddsSequenceProfileUrl = url;
-    ddsSequenceProfilePromise = fetch(url)
-        .then((res) =>
-        {
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            return res.arrayBuffer();
-        })
-        .then((arrayBuffer) =>
-        {
-            const profile = createDdsProfileFromData(new DataView(arrayBuffer));
-            ddsSequenceProfile = profile;
-            return profile;
-        })
-        .catch(() =>
-        {
-            ddsSequenceProfile = null;
-            return null;
-        })
-        .finally(() =>
-        {
-            ddsSequenceProfilePromise = null;
-        });
-
-    return ddsSequenceProfilePromise;
-}
-
-function parseDds(arrayBuffer, includeInfo)
+function parseDds(arrayBuffer)
 {
     const data = new DataView(arrayBuffer);
     if (data.byteLength < 128) throw new Error("DDS file too small");
@@ -792,8 +1048,6 @@ function parseDds(arrayBuffer, includeInfo)
     const gMask = data.getUint32(96, true);
     const bMask = data.getUint32(100, true);
     const aMask = data.getUint32(104, true);
-    const mipMapCount = includeInfo ? Math.max(1, data.getUint32(28, true) || 1) : 1;
-    const caps2 = includeInfo ? data.getUint32(112, true) : 0;
 
     let offset = 128;
     let dxgiFormat = null;
@@ -805,7 +1059,7 @@ function parseDds(arrayBuffer, includeInfo)
 
     let pixels = null;
     let format = "UNKNOWN";
-    let pixelFormat = CGL.Texture.PFORMATSTR_RGBA8UB;
+    let pixelFormat = PFORMAT_RGBA8UB;
     let isCompressedDxt = false;
     let compressedData = null;
 
@@ -887,7 +1141,7 @@ function parseDds(arrayBuffer, includeInfo)
             pixels[out + 3] = data.getFloat32(base + 12, true);
         }
         format = "A32B32G32R32F";
-        pixelFormat = CGL.Texture.PFORMATSTR_RGBA32F;
+        pixelFormat = PFORMAT_RGBA32F;
     }
     else if ((pfFlags & DDS_RGB) && rgbBits === 32)
     {
@@ -925,7 +1179,7 @@ function parseDds(arrayBuffer, includeInfo)
             pixels[out + 3] = data.getFloat32(base + 12, true);
         }
         format = "A32B32G32R32F";
-        pixelFormat = CGL.Texture.PFORMATSTR_RGBA32F;
+        pixelFormat = PFORMAT_RGBA32F;
     }
     else if ((pfFlags & DDS_FOURCC) && fourCC === FOURCC_A16B16G16R16F)
     {
@@ -945,229 +1199,8 @@ function parseDds(arrayBuffer, includeInfo)
         "isCompressedDxt": isCompressedDxt,
         "compressedData": compressedData,
         "format": format,
-        "pixelFormat": pixelFormat,
-        "info": includeInfo ? {
-            "format": format,
-            "pixelFormat": pixelFormat,
-            "fourCC": fourCC,
-            "fourCCString": fourCCToString(fourCC),
-            "dxgiFormat": dxgiFormat || null,
-            "pfFlags": pfFlags,
-            "rgbBits": rgbBits,
-            "width": width,
-            "height": height,
-            "mipMapCount": mipMapCount,
-            "isCubemap": (caps2 & 0x00000200) !== 0,
-            "highSpeedEnabled": highSpeedDds.get(),
-            "fastPathUsed": false,
-            "fastPathReason": ""
-        } : null
+        "pixelFormat": pixelFormat
     };
-}
-
-function realReload(nocache)
-{
-    op.checkMainloopExists();
-    if (!active.get()) return;
-    if (loadingId)loadingId = finishPatchLoading(loadingId);
-
-    loadingId = startPatchLoading(op.objName, filename.get());
-
-    let url = op.patch.getFilePath(String(filename.get()));
-
-    if (addCacheBust.get() || nocache === true) url = CABLES.cacheBust(url);
-
-    if (String(filename.get()).indexOf("data:") == 0) url = filename.get();
-
-    let needsRefresh = false;
-    loadedFilename = filename.get();
-
-    if ((filename.get() && filename.get().length > 1))
-    {
-        loaded.set(false);
-        loading.set(true);
-
-        const fileToLoad = filename.get();
-
-        //op.setUiAttrib({ "extendTitle": CABLES.basename(url) });
-        if (needsRefresh) op.refreshParams();
-
-        runAssetLoadingTask(() =>
-        {
-            op.setUiError("urlerror", null);
-            const isDdsFile = /\.dds($|\?)/i.test(url) || /\.dds$/i.test(String(fileToLoad));
-            if (isDdsFile)
-            {
-                fetch(url)
-                    .then((res) =>
-                    {
-                        if (!res.ok) throw new Error("HTTP " + res.status);
-                        return res.arrayBuffer();
-                    })
-                    .then(async (arrayBuffer) =>
-                    {
-                        if (filename.get() != fileToLoad)
-                        {
-                            loadingId = finishPatchLoading(loadingId);
-                            return;
-                        }
-
-                        if (tex)tex.delete();
-
-                        const includeInfo = !highSpeedDds.get();
-                        let dds = null;
-                        if (sequenceOptimizeDds.get())
-                        {
-                            const profile = ddsSequenceProfile || await ensureDdsSequenceProfile();
-                            if (profile) dds = parseDdsWithProfile(arrayBuffer, profile, includeInfo);
-                        }
-
-                        if (!dds) dds = parseDds(arrayBuffer, includeInfo);
-
-                        if (dds.info) ddsInfoOut.setRef(dds.info);
-                        else ddsInfoOut.set(null);
-                        const ddsFilter = cgl_filter === CGL.Texture.FILTER_MIPMAP ? CGL.Texture.FILTER_LINEAR : cgl_filter;
-                        let ddsTex = null;
-
-                        if (highSpeedDds.get() && dds.isCompressedDxt)
-                        {
-                            const fastResult = tryCreateCompressedDdsTexture(dds, ddsFilter, cgl_wrap);
-                            if (fastResult.tex)
-                            {
-                                ddsTex = fastResult.tex;
-                                if (dds.info)
-                                {
-                                    dds.info.fastPathUsed = true;
-                                    dds.info.fastPathReason = "Uploaded compressed DDS blocks directly";
-                                }
-                            }
-                            else
-                            {
-                                if (dds.info)
-                                {
-                                    dds.info.fastPathUsed = false;
-                                    dds.info.fastPathReason = fastResult.reason || "Fell back to CPU decode";
-                                }
-                            }
-                        }
-
-                        if (!ddsTex)
-                        {
-                            const pixels = decodeDdsPixels(dds, arrayBuffer);
-                            ddsTex = new CGL.Texture(cgl, {
-                                "filter": ddsFilter,
-                                "wrap": cgl_wrap,
-                                "pixelFormat": dds.pixelFormat
-                            });
-
-                            ddsTex.flip = flip.get();
-                            ddsTex.initFromData(pixels, dds.width, dds.height, ddsFilter, cgl_wrap);
-
-                            if (dds.info && !dds.info.fastPathReason)
-                            {
-                                dds.info.fastPathReason = dds.isCompressedDxt ? "Fast path disabled" : "Format uses direct pixel upload";
-                            }
-                        }
-
-                        if (dds.info) ddsInfoOut.setRef(dds.info);
-
-                        width.set(dds.width);
-                        height.set(dds.height);
-                        ratio.set(dds.width / dds.height);
-
-                        tex = ddsTex;
-                        textureOut.setRef(tex);
-
-                        loading.set(false);
-                        loaded.set(true);
-
-                        if (inFreeMemory.get()) tex.image = null;
-
-                        if (loadingId)
-                        {
-                            loadingId = finishPatchLoading(loadingId);
-                        }
-                        op.checkMainloopExists();
-                    })
-                    .catch((err) =>
-                    {
-                        if (filename.get() != fileToLoad)
-                        {
-                            loadingId = finishPatchLoading(loadingId);
-                            return;
-                        }
-
-                        const t = CGL.Texture.getErrorTexture(cgl);
-                                                            loadingId = finishPatchLoading(loadingId);
-                        ddsInfoOut.set(null);
-                        loading.set(false);
-
-                        op.setUiError("urlerror", "could not load DDS texture: \"" + filename.get() + "\" (" + (err && err.message ? err.message : "unknown error") + ")", 2);
-                        loadingId = finishPatchLoading(loadingId);
-                    });
-
-                op.checkMainloopExists();
-                return;
-            }
-
-            ddsInfoOut.set(null);
-
-            const loadOptions = {
-                "anisotropic": cgl_aniso,
-                "wrap": cgl_wrap,
-                "filter": cgl_filter,
-                "flip": flip.get(),
-                "unpackAlpha": unpackAlpha.get(),
-                "pixelFormat": getPixelFormat()
-            };
-
-            CGL.Texture.load(cgl, url, function (err, newTex)
-            {
-                if (filename.get() != fileToLoad)
-                {
-                    loadingId = finishPatchLoading(loadingId);
-                    return;
-                }
-
-                if (tex)tex.delete();
-
-                if (err)
-                {
-                    const t = CGL.Texture.getErrorTexture(cgl);
-                    textureOut.setRef(t);
-
-                    op.setUiError("urlerror", "could not load texture: \"" + filename.get() + "\"", 2);
-                    loadingId = finishPatchLoading(loadingId);
-                    return;
-                }
-
-                width.set(newTex.width);
-                height.set(newTex.height);
-                ratio.set(newTex.width / newTex.height);
-
-                tex = newTex;
-                textureOut.setRef(tex);
-
-                loading.set(false);
-                loaded.set(true);
-
-                if (inFreeMemory.get()) tex.image = null;
-
-                if (loadingId)
-                {
-                    loadingId = finishPatchLoading(loadingId);
-                }
-                op.checkMainloopExists();
-            }, loadOptions);
-
-            op.checkMainloopExists();
-        });
-    }
-    else
-    {
-        setTempTexture();
-        loadingId = finishPatchLoading(loadingId);
-    }
 }
 
 function onFilterChange()
@@ -1175,12 +1208,9 @@ function onFilterChange()
     if (tfilter.get() == "nearest") cgl_filter = CGL.Texture.FILTER_NEAREST;
     else if (tfilter.get() == "linear") cgl_filter = CGL.Texture.FILTER_LINEAR;
     else if (tfilter.get() == "mipmap") cgl_filter = CGL.Texture.FILTER_MIPMAP;
-    else if (tfilter.get() == "Anisotropic") cgl_filter = CGL.Texture.FILTER_ANISOTROPIC;
-    aniso.setUiAttribs({ "greyout": cgl_filter != CGL.Texture.FILTER_MIPMAP });
 
-    cgl_aniso = parseFloat(aniso.get());
-
-    reloadSoon();
+    _needsClear = true;
+    _needsPreload = true;
 }
 
 function onWrapChange()
@@ -1189,22 +1219,12 @@ function onWrapChange()
     if (wrap.get() == "mirrored repeat") cgl_wrap = CGL.Texture.WRAP_MIRRORED_REPEAT;
     if (wrap.get() == "clamp to edge") cgl_wrap = CGL.Texture.WRAP_CLAMP_TO_EDGE;
 
-    reloadSoon();
+    _needsClear = true;
+    _needsPreload = true;
 }
 
-op.onFileChanged = function (fn)
+op.onDelete = function ()
 {
-    if (referenceDds.get() && referenceDds.get().indexOf(fn) > -1)
-    {
-        ddsSequenceProfile = null;
-        ddsSequenceProfileUrl = null;
-        ddsSequenceProfilePromise = null;
-    }
-
-    if (filename.get() && filename.get().indexOf(fn) > -1)
-    {
-        textureOut.setRef(CGL.Texture.getEmptyTexture(op.patch.cgl));
-        textureOut.setRef(CGL.Texture.getTempTexture(cgl));
-        realReload(true);
-    }
+    clearAllFrames();
+    terminateWorkerPool();
 };
