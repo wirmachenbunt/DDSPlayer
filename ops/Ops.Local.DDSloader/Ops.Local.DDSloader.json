@@ -1,0 +1,133 @@
+{
+    "id": "f4b6e85a-6d25-40a5-ab5a-2eae35379891",
+    "created": 1772266896450,
+    "license": "MIT",
+    "authorName": "",
+    "layout": {
+        "portsIn": [
+            {
+                "type": 5,
+                "name": "File"
+            },
+            {
+                "type": 0,
+                "name": "Filter index",
+                "values": [
+                    "nearest",
+                    "linear",
+                    "mipmap"
+                ],
+                "subType": "integer"
+            },
+            {
+                "type": 0,
+                "name": "Wrap index",
+                "subType": "integer"
+            },
+            {
+                "type": 0,
+                "name": "Anisotropic index",
+                "values": [
+                    "0",
+                    "1",
+                    "2",
+                    "4",
+                    "8",
+                    "16"
+                ],
+                "subType": "integer"
+            },
+            {
+                "type": 0,
+                "name": "Data Format index",
+                "values": [
+                    "R",
+                    "RG",
+                    "RGB",
+                    "RGBA",
+                    "SRGBA"
+                ],
+                "subType": "integer"
+            },
+            {
+                "type": 0,
+                "name": "Flip",
+                "subType": "boolean"
+            },
+            {
+                "type": 0,
+                "name": "Active",
+                "subType": "boolean"
+            },
+            {
+                "type": 0,
+                "name": "High Speed DDS",
+                "subType": "boolean"
+            },
+            {
+                "type": 0,
+                "name": "Sequence Optimized DDS",
+                "subType": "boolean"
+            },
+            {
+                "type": 5,
+                "name": "Reference DDS"
+            },
+            {
+                "type": 0,
+                "name": "Save Memory",
+                "subType": "boolean"
+            },
+            {
+                "type": 0,
+                "name": "Add Cachebuster",
+                "subType": "boolean"
+            },
+            {
+                "type": 0,
+                "name": "Use Patch Loading",
+                "subType": "boolean"
+            },
+            {
+                "type": 1,
+                "name": "Reload"
+            }
+        ],
+        "portsOut": [
+            {
+                "type": 2,
+                "name": "Texture",
+                "objType": "texture"
+            },
+            {
+                "type": 2,
+                "name": "Format Info"
+            },
+            {
+                "type": 0,
+                "name": "Width",
+                "subType": "number"
+            },
+            {
+                "type": 0,
+                "name": "Height",
+                "subType": "number"
+            },
+            {
+                "type": 0,
+                "name": "Aspect Ratio",
+                "subType": "number"
+            },
+            {
+                "type": 0,
+                "name": "Loaded",
+                "subType": "boolean"
+            },
+            {
+                "type": 0,
+                "name": "Loading",
+                "subType": "boolean"
+            }
+        ]
+    }
+}
