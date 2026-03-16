@@ -47,8 +47,11 @@ let _needsClear = false;        // dirty: directory or filter/wrap changed
 // ---- Texture pool (reusable GPU textures, mirrors VVVV SetBySRV reuse) ----
 // One texture per visible slot. Re-upload DDS data into existing GL texture
 // instead of creating/deleting textures per frame.
+// Uses texStorage2D (WebGL2) for immutable allocation + compressedTexSubImage2D
+// to avoid driver reallocation on every frame swap.
 const _texPool = [];             // CGL.Texture[] — reusable pool
-let _texPoolMeta = [];           // string[] — url currently in each pool slot
+let _texPoolMeta = [];           // {url, width, height, internalFormat, immutable}[] per slot
+let _hasTexStorage = undefined;  // cached: gl.texStorage2D availability
 
 function getOrCreatePoolTexture(slot, dds)
 {
@@ -69,37 +72,72 @@ function getOrCreatePoolTexture(slot, dds)
 
 function uploadToPoolTexture(slot, dds, frameUrl)
 {
-    // Skip re-upload if same content already in this slot
-    if (_texPoolMeta[slot] === frameUrl) return _texPool[slot];
+    var meta = _texPoolMeta[slot];
 
-    var tex = getOrCreatePoolTexture(slot, dds);
+    // Skip re-upload if same content already in this slot
+    if (meta && meta.url === frameUrl) return _texPool[slot];
+
     var gl = cgl.gl;
-    var ddsFilter = cgl_filter === CGL.Texture.FILTER_MIPMAP ? CGL.Texture.FILTER_LINEAR : cgl_filter;
+    if (_hasTexStorage === undefined) _hasTexStorage = typeof gl.texStorage2D === "function";
 
     if (dds.isCompressedDxt && dds.compressedData)
     {
         if (_cachedS3tc === undefined) _cachedS3tc = getS3tcExtension(gl);
         if (_cachedBptc === undefined) _cachedBptc = getBptcExtension(gl);
         var internalFormat = getCompressedInternalFormat(_cachedS3tc, _cachedBptc, dds.format);
-        if (internalFormat)
+        if (!internalFormat) return null;
+
+        // Check if existing immutable texture matches dimensions + format
+        var canSubImage = meta && meta.immutable &&
+            meta.width === dds.width && meta.height === dds.height &&
+            meta.internalFormat === internalFormat;
+
+        if (!canSubImage)
         {
-            tex.width = dds.width;
-            tex.height = dds.height;
-            gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+            // Dimensions or format changed — need a new texture
+            if (_texPool[slot]) _texPool[slot].delete();
+            _texPool[slot] = null;
+            _texPoolMeta[slot] = null;
+        }
+
+        var tex = getOrCreatePoolTexture(slot, dds);
+        tex.width = dds.width;
+        tex.height = dds.height;
+        gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+
+        if (_hasTexStorage && !canSubImage)
+        {
+            // First upload for this size/format: allocate immutable storage once
+            gl.texStorage2D(gl.TEXTURE_2D, 1, internalFormat, dds.width, dds.height);
+            gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, dds.width, dds.height, internalFormat, dds.compressedData);
+            tex._setFilter();
+            _texPoolMeta[slot] = { "url": frameUrl, "width": dds.width, "height": dds.height, "internalFormat": internalFormat, "immutable": true };
+        }
+        else if (_hasTexStorage && canSubImage)
+        {
+            // Same size/format: just sub-image update — no reallocation, no filter re-set
+            gl.compressedTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, dds.width, dds.height, internalFormat, dds.compressedData);
+            meta.url = frameUrl;
+        }
+        else
+        {
+            // WebGL1 fallback
             gl.compressedTexImage2D(gl.TEXTURE_2D, 0, internalFormat, dds.width, dds.height, 0, dds.compressedData);
             tex._setFilter();
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            _texPoolMeta[slot] = frameUrl;
-            return tex;
+            _texPoolMeta[slot] = { "url": frameUrl, "width": dds.width, "height": dds.height, "internalFormat": internalFormat, "immutable": false };
         }
+
+        return tex;
     }
 
     var pixels = dds.pixels;
     if (!pixels) return null;
 
+    var tex = getOrCreatePoolTexture(slot, dds);
+    var ddsFilter = cgl_filter === CGL.Texture.FILTER_MIPMAP ? CGL.Texture.FILTER_LINEAR : cgl_filter;
     tex.flip = flip.get();
     tex.initFromData(pixels, dds.width, dds.height, ddsFilter, cgl_wrap);
-    _texPoolMeta[slot] = frameUrl;
+    _texPoolMeta[slot] = { "url": frameUrl, "width": dds.width, "height": dds.height, "internalFormat": 0, "immutable": false };
     return tex;
 }
 
